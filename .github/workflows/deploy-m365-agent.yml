@@ -1,0 +1,180 @@
+﻿name: Build and Deploy M365 Agent
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'TravelAgent/**'
+      - 'M365Agent/**'
+      - 'TravelAgent.ServiceDefaults/**'
+      - 'Flights.Api/**'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - prod
+
+env:
+  DOTNET_VERSION: '10.0.x'
+  WORKING_DIRECTORY: './TravelAgent'
+  M365_WORKING_DIRECTORY: './M365Agent'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore dependencies
+        run: dotnet restore
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+
+      - name: Build project
+        run: dotnet build --configuration Release --no-restore
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+
+      - name: Publish project
+        run: dotnet publish --configuration Release --output ./publish --no-build
+        working-directory: ${{ env.WORKING_DIRECTORY }}
+        env:
+          ASPNETCORE_ENVIRONMENT: Production
+
+      - name: Upload artifact for deployment
+        uses: actions/upload-artifact@v4
+        with:
+          name: travel-agent    
+          path: ${{ env.WORKING_DIRECTORY }}/publish
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    environment: 
+      name: ${{ github.event.inputs.environment || 'dev' }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download artifact from build job
+        uses: actions/download-artifact@v4
+        with:
+          name: travel-agent
+          path: ./publish
+
+      - name: Setup Node.js (for Teams Toolkit CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Microsoft 365 Agents Toolkit CLI
+        run: npm install -g @microsoft/m365agentstoolkit-cli
+        
+      - name: Verify CLI Installation
+        run: |
+          echo "Verifying M365 Agents Toolkit CLI installation..."
+          atk --version
+
+      - name: Setup environment variables
+        working-directory: ${{ env.M365_WORKING_DIRECTORY }}
+        run: |
+          ENV_NAME="${{ github.event.inputs.environment || 'dev' }}"
+          echo "TEAMSFX_ENV=$ENV_NAME" >> $GITHUB_ENV
+          
+          # Set CI mode to disable interactive prompts globally
+          echo "CI=true" >> $GITHUB_ENV
+          
+          # Create env file if it doesn't exist
+          mkdir -p ./env
+          
+          # Set environment variables from secrets
+          cat > ./env/.env.$ENV_NAME.user << EOF
+          SECRET_AZURE_OPENAI_API_KEY=${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_ENDPOINT=${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_DEPLOYMENT_NAME=${{ secrets.AZURE_OPENAI_DEPLOYMENT_NAME }}
+          SECRET_AAD_APP_CLIENT_SECRET=${{ secrets.AAD_APP_CLIENT_SECRET }}
+          EOF
+      
+      - name: Authenticate M365 Agents Toolkit CLI with Azure
+        run: |
+          # Extract service principal credentials from Azure credentials
+          CLIENT_ID=$(echo '${{ secrets.AZURE_CREDENTIALS }}' | jq -r '.clientId')
+          CLIENT_SECRET=$(echo '${{ secrets.AZURE_CREDENTIALS }}' | jq -r '.clientSecret')
+          TENANT_ID=$(echo '${{ secrets.AZURE_CREDENTIALS }}' | jq -r '.tenantId')
+          
+          echo "Authenticating M365 Agents Toolkit CLI..."
+          # Login to Azure using atk CLI (REQUIRED for atk commands)
+          npx atk auth login azure \
+            --username "$CLIENT_ID" \
+            --service-principal true \
+            --tenant "$TENANT_ID" \
+            --password "$CLIENT_SECRET" \
+            --interactive false
+          
+          echo "✅ M365 Agents Toolkit CLI authenticated with Azure"
+
+      - name: Load environment variables from .env.dev
+        working-directory: ${{ env.M365_WORKING_DIRECTORY }}
+        run: |
+          ENV_NAME="${{ github.event.inputs.environment || 'dev' }}"
+          
+          # Load variables from .env.dev (or .env.$ENV_NAME)
+          if [ -f "./env/.env.$ENV_NAME" ]; then
+            echo "Loading environment variables from .env.$ENV_NAME"
+            # Export each line as an environment variable
+            while IFS='=' read -r key value; do
+              # Skip comments and empty lines
+              if [[ ! $key =~ ^#.*$ ]] && [[ -n $key ]]; then
+                # Remove any trailing comments and whitespace
+                value=$(echo "$value" | sed 's/#.*$//' | xargs)
+                echo "$key=$value" >> $GITHUB_ENV
+                echo "Loaded: $key"
+              fi
+            done < "./env/.env.$ENV_NAME"
+          else
+            echo "Warning: .env.$ENV_NAME file not found"
+          fi
+
+      - name: Update Teams App
+        working-directory: ${{ env.M365_WORKING_DIRECTORY }}
+        run: |
+          # Set additional environment variables needed for M365 Agents Toolkit
+          export AZURE_SUBSCRIPTION_ID=${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          export AZURE_RESOURCE_GROUP_NAME=${{ secrets.AZURE_RESOURCE_GROUP_NAME }}
+          
+          # Set CI mode to suppress interactive prompts
+          export CI=true
+          
+          # Display some key variables for debugging (without sensitive data)
+          echo "Environment: ${{ github.event.inputs.environment || 'dev' }}"
+          echo "BOT_ID: $BOT_ID"
+          echo "TEAMS_APP_ID: $TEAMS_APP_ID"
+          echo "BOT_DOMAIN: $BOT_DOMAIN"
+          
+          # Validate and update the app package using M365 Agents Toolkit CLI
+          # Note: We only update the Teams app manifest, NOT deploy code (already done above)
+          atk validate --env ${{ github.event.inputs.environment || 'dev' }} --interactive false
+          atk deploy --env ${{ github.event.inputs.environment || 'dev' }} --interactive false
+
+      - name: Package app
+        working-directory: ${{ env.M365_WORKING_DIRECTORY }}
+        run: |
+          atk package --env ${{ github.event.inputs.environment || 'dev' }} --manifest-file ./appPackage/manifest.json
+
+      - name: upload appPackage
+        uses: actions/upload-artifact@v4
+        with:
+          name: M365-app
+          path: ${{ env.M365_WORKING_DIRECTORY }}/appPackage/build/appPackage.dev.zip
